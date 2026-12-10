@@ -35,6 +35,41 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# H.264(pipe:0)を yuv420p の rawvideo(pipe:1)に連続デコードする ffmpeg の引数。
+# 遅延を最小にするため fps フィルタは使わず、入力のフレームをそのまま出す。
+_DECODER_ARGS: tuple[str, ...] = (
+    "ffmpeg",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-nostdin",
+    # 入力オプション: バッファリングを最小化
+    "-fflags",
+    "+genpts+discardcorrupt",
+    "-flags",
+    "low_delay",
+    "-probesize",
+    "32",
+    "-analyzeduration",
+    "0",
+    "-f",
+    "h264",
+    "-i",
+    "pipe:0",
+    # 出力オプション: フレームを即座に出力
+    # ffmpeg 9 で -vsync が削除された。-fps_mode は ffmpeg 5.1 以降で使える
+    "-fps_mode",
+    "passthrough",
+    "-pix_fmt",
+    "yuv420p",
+    "-f",
+    "rawvideo",
+    "-flush_packets",
+    "1",
+    "pipe:1",
+)
+
 _RE_DIM = re.compile(r"(?P<w>\d{2,5})x(?P<h>\d{2,5})")
 
 
@@ -323,37 +358,7 @@ class CaptureWorker:
         # NOTE: ffmpeg must be installed in the runtime environment.
         # We decode continuously to rawvideo (yuv420p) and keep only the latest frame.
         # NOTE: fps フィルタは削除。入力フレームレートをそのまま使用し、遅延を最小化する。
-        args = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-nostats",
-            "-nostdin",
-            # 入力オプション: バッファリングを最小化
-            "-fflags",
-            "+genpts+discardcorrupt",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            # 出力オプション: フレームを即座に出力
-            "-vsync",
-            "passthrough",
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "rawvideo",
-            "-flush_packets",
-            "1",
-            "pipe:1",
-        ]
+        args = list(_DECODER_ARGS)
 
         self._proc = await asyncio.create_subprocess_exec(
             *args,
