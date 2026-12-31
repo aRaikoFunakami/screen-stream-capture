@@ -164,7 +164,7 @@ class ScrcpyClient:
         while True:
             if self._server_process.returncode is not None:
                 output = (await self._server_process.stdout.read()).decode(errors="replace").strip()
-                raise RuntimeError(f"scrcpy-server exited unexpectedly: {output[:500]}")
+                raise ConnectionError(f"scrcpy-server exited unexpectedly: {output[:500]}")
             try:
                 self._reader, self._writer = await asyncio.open_connection(
                     self.connect_host, self.local_port
@@ -182,7 +182,8 @@ class ScrcpyClient:
         """サーバーを起動し接続
         
         Raises:
-            RuntimeError: 既に起動中、またはサーバー起動に失敗した場合
+            RuntimeError: 既に起動中、または adb の操作に失敗した場合
+            ConnectionError: scrcpy-server が終了した、または応答しない場合（呼び出し元が再試行できる）
         """
         if self._running:
             raise RuntimeError("Client already running")
@@ -194,7 +195,7 @@ class ScrcpyClient:
             try:
                 await asyncio.wait_for(self._connect(), timeout=CONNECT_TIMEOUT)
             except asyncio.TimeoutError:
-                raise RuntimeError(f"scrcpy-server did not respond within {CONNECT_TIMEOUT}s")
+                raise ConnectionError(f"scrcpy-server did not respond within {CONNECT_TIMEOUT}s")
             self._running = True
         except BaseException:  # 取り消されたときも、端末とホストに残さない
             await self.stop()

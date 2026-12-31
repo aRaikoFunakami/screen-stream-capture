@@ -249,13 +249,15 @@ class StreamSession:
         
         logger.info(f"Starting stream session for {self.serial}")
         
-        self._client = ScrcpyClient(
+        client = ScrcpyClient(
             serial=self.serial,
             server_jar=self.server_jar,
             config=self.config,
         )
-        await self._client.start()
+        await client.start()
         
+        # 起動し終えてから持つ。先に持つと、起動中に呼ばれた stop() が起動途中のクライアントを止める
+        self._client = client
         self._running = True
         self._broadcast_task = asyncio.create_task(self._run_broadcast())
         

@@ -13,6 +13,7 @@ import pytest
 
 from android_screen_stream import client as client_mod
 from android_screen_stream.client import ScrcpyClient
+from android_screen_stream import session as session_mod
 from android_screen_stream.session import StreamSession
 
 FAKE_ADB = """#!/bin/sh
@@ -92,7 +93,7 @@ async def test_start_failure_reports_reason_and_removes_forward(fake_adb, jar):
     log = fake_adb("echo 'ERROR: Address already in use'; exit 1")
     server, port = await _forward(b"", not_ready=99)
     async with server:
-        with pytest.raises(RuntimeError, match="Address already in use"):
+        with pytest.raises(ConnectionError, match="Address already in use"):
             await _client(jar, port).start()
     assert log.read_text().splitlines()[-1] == f"-s dev forward --remove tcp:{port}"
 
@@ -102,7 +103,7 @@ async def test_start_times_out_when_server_never_responds(fake_adb, jar, monkeyp
     monkeypatch.setattr(client_mod, "CONNECT_TIMEOUT", 0.5, raising=False)
     server, port = await _forward(b"", not_ready=10**6)
     async with server:
-        with pytest.raises(RuntimeError, match="did not respond"):
+        with pytest.raises(ConnectionError, match="did not respond"):
             await asyncio.wait_for(_client(jar, port).start(), timeout=5)
     assert log.read_text().splitlines()[-1] == f"-s dev forward --remove tcp:{port}"
 
@@ -140,6 +141,38 @@ async def test_session_stop_cleans_client_after_stream_ended(jar):
     await session.stop()
     await session.stop()
     assert c.stopped == 1
+
+
+async def test_session_stop_during_start_does_not_break_starting_client(jar, monkeypatch):
+    gate = asyncio.Event()
+
+    class SlowClient:
+        stopped = 0
+
+        def __init__(self, **_):
+            clients.append(self)
+
+        async def start(self):
+            await gate.wait()
+
+        async def stream(self):
+            await asyncio.sleep(30)
+            yield b""
+
+        async def stop(self):
+            self.stopped += 1
+
+    clients: list[SlowClient] = []
+    monkeypatch.setattr(session_mod, "ScrcpyClient", SlowClient)
+    session = StreamSession("dev", jar)
+    starting = asyncio.create_task(session.start())
+    await asyncio.sleep(0)
+    await session.stop()  # 起動中に別の視聴者が get_or_create を呼んだとき
+    gate.set()
+    await starting
+    assert clients[0].stopped == 0
+    await session.stop()
+    assert clients[0].stopped == 1
 
 
 SERIAL = os.environ.get("ANDROID_SERIAL")
