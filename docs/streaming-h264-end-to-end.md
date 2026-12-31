@@ -17,12 +17,12 @@
 graph LR
   subgraph Android[Android Device]
     S[scrcpy-server\n(raw_stream=true)]
-    UDS[localabstract:scrcpy\n(unix domain socket)]
+    UDS[localabstract:scrcpy_SCID\n(unix domain socket)]
     S --> UDS
   end
 
   subgraph Host[Backend (FastAPI + android-screen-stream)]
-    ADB[adb forward\n tcp:PORT -> localabstract:scrcpy]
+    ADB[adb forward\n tcp:PORT -> localabstract:scrcpy_SCID]
     C[ScrcpyClient\n(adb push/forward/shell + TCP read)]
     SS[StreamSession\n(NAL抽出 + late-join GOP prefill)]
     WS[FastAPI WebSocket\n/api/ws/stream/{serial}]
@@ -60,7 +60,7 @@ sequenceDiagram
   SM->>SC: start()
 
   SC->>ADB: adb push scrcpy-server.jar -> /data/local/tmp/
-  SC->>ADB: adb forward tcp:PORT localabstract:scrcpy
+  SC->>ADB: adb forward tcp:PORT localabstract:scrcpy_SCID
   SC->>ADB: adb shell app_process ... raw_stream=true + StreamConfig args
   ADB->>S: start scrcpy-server
 
@@ -99,7 +99,7 @@ sequenceDiagram
 ### 3.3 android-screen-stream: scrcpy-server 起動（adb 経由）と TCP 受信
 
 - jar を端末へ push
-- `adb forward tcp:PORT localabstract:scrcpy`
+- `adb forward tcp:PORT localabstract:scrcpy_SCID`
 - `adb shell ... app_process ... com.genymobile.scrcpy.Server ... raw_stream=true ...` でサーバ起動
 - `asyncio.open_connection(host, PORT)` でローカル TCP に接続し、`reader.read(65536)` で任意分割 chunk を読む
 
