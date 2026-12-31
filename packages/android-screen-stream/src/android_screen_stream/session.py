@@ -249,13 +249,15 @@ class StreamSession:
         
         logger.info(f"Starting stream session for {self.serial}")
         
-        self._client = ScrcpyClient(
+        client = ScrcpyClient(
             serial=self.serial,
             server_jar=self.server_jar,
             config=self.config,
         )
-        await self._client.start()
+        await client.start()
         
+        # 起動し終えてから持つ。先に持つと、起動中に呼ばれた stop() が起動途中のクライアントを止める
+        self._client = client
         self._running = True
         self._broadcast_task = asyncio.create_task(self._run_broadcast())
         
@@ -263,7 +265,9 @@ class StreamSession:
     
     async def stop(self) -> None:
         """ストリーミングセッションを停止"""
-        if not self._running:
+        # 端末側が先に閉じると _running は False になる。その場合もクライアントの後始末は要る
+        client, self._client = self._client, None
+        if not self._running and client is None:
             return
         
         logger.info(f"Stopping stream session for {self.serial}")
@@ -284,9 +288,8 @@ class StreamSession:
                 pass
             self._delayed_stop_task = None
         
-        if self._client:
-            await self._client.stop()
-            self._client = None
+        if client:
+            await client.stop()
 
         # 解析/キャッシュをリセット
         self._extractor = _H264UnitExtractor()
