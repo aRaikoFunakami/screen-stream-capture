@@ -7,6 +7,7 @@ ScrcpyClient - scrcpy-serverに直接接続してraw H.264ストリームを取�
 import asyncio
 import logging
 import os
+import secrets
 import socket
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -14,6 +15,9 @@ from typing import AsyncIterator, Optional
 from .config import StreamConfig
 
 logger = logging.getLogger(__name__)
+
+CONNECT_TIMEOUT = 8.0  # scrcpy-server の起動から最初の応答まで
+ADB_TIMEOUT = 15.0
 
 
 class ScrcpyClient:
@@ -67,6 +71,10 @@ class ScrcpyClient:
         if not self.server_jar.exists():
             raise FileNotFoundError(f"Server jar not found: {self.server_jar}")
         
+        # socket の名前を接続ごとに分ける(31bit 以内の 8 桁 16 進)。固定名だと、端末に残った別の
+        # scrcpy-server のせいで "Address already in use" になり、以後ずっと起動できない
+        self.scid = f"{secrets.randbits(31):08x}"
+        
         self._server_process: Optional[asyncio.subprocess.Process] = None
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
@@ -87,7 +95,14 @@ class ScrcpyClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await proc.communicate()
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=ADB_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"adb {' '.join(args[:2])} timed out")
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
         return proc.returncode or 0, stdout.decode(), stderr.decode()
     
     async def _push_server(self) -> None:
@@ -107,7 +122,7 @@ class ScrcpyClient:
 
         # 新しいフォワードを設定
         code, stdout, stderr = await self._run_adb(
-            "forward", f"tcp:{self.local_port}", "localabstract:scrcpy"
+            "forward", f"tcp:{self.local_port}", f"localabstract:scrcpy_{self.scid}"
         )
         if code != 0:
             raise RuntimeError(f"Failed to setup tunnel: {stderr}")
@@ -120,11 +135,14 @@ class ScrcpyClient:
             f"CLASSPATH={self.DEVICE_JAR_PATH}",
             "app_process", "/", "com.genymobile.scrcpy.Server",
             self.SERVER_VERSION,
+            f"scid={self.scid}",
             "tunnel_forward=true",
             "audio=false",
             "control=false",
             "cleanup=false",
             "raw_stream=true",
+            # 準備ができたことを最初の 1 バイトで知る。raw_stream=true が無効にするので、必ず後に置く
+            "send_dummy_byte=true",
         ] + self.config.to_scrcpy_args()
         
         logger.info(f"Starting scrcpy-server: {' '.join(cmd)}")
@@ -134,31 +152,31 @@ class ScrcpyClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
-        
-        # サーバーが起動するまで待機
-        await asyncio.sleep(1.5)
-        
-        if self._server_process.returncode is not None:
-            raise RuntimeError("Server process exited unexpectedly")
-        
-        logger.info("Server started successfully")
     
     async def _connect(self) -> None:
-        """TCPソケットに接続"""
+        """scrcpy-server の最初の応答が届くまでつなぎ直す
+        
+        adb forward は、端末側の socket がまだ無くても接続を受け付けてから閉じる。
+        つながっただけでは準備完了と判断できないので、ダミーの 1 バイトを待つ。
+        """
         logger.info(f"Connecting to {self.connect_host}:{self.local_port}")
         
-        for attempt in range(10):
+        while True:
+            if self._server_process.returncode is not None:
+                output = (await self._server_process.stdout.read()).decode(errors="replace").strip()
+                raise RuntimeError(f"scrcpy-server exited unexpectedly: {output[:500]}")
             try:
                 self._reader, self._writer = await asyncio.open_connection(
                     self.connect_host, self.local_port
                 )
+                await self._reader.readexactly(1)
                 logger.info("Connected to server")
                 return
-            except ConnectionRefusedError:
-                if attempt < 9:
-                    await asyncio.sleep(0.5)
-                else:
-                    raise
+            except (OSError, asyncio.IncompleteReadError):
+                if self._writer:
+                    self._writer.close()
+                    self._reader = self._writer = None
+                await asyncio.sleep(0.2)
     
     async def start(self) -> None:
         """サーバーを起動し接続
@@ -173,9 +191,12 @@ class ScrcpyClient:
             await self._push_server()
             await self._setup_tunnel()
             await self._start_server()
-            await self._connect()
+            try:
+                await asyncio.wait_for(self._connect(), timeout=CONNECT_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise RuntimeError(f"scrcpy-server did not respond within {CONNECT_TIMEOUT}s")
             self._running = True
-        except Exception:
+        except BaseException:  # 取り消されたときも、端末とホストに残さない
             await self.stop()
             raise
     
@@ -222,12 +243,19 @@ class ScrcpyClient:
             self._reader = None
         
         if self._server_process:
-            self._server_process.terminate()
-            try:
-                await asyncio.wait_for(self._server_process.wait(), timeout=3)
-            except asyncio.TimeoutError:
-                self._server_process.kill()
+            if self._server_process.returncode is None:
+                self._server_process.terminate()
+                try:
+                    await asyncio.wait_for(self._server_process.wait(), timeout=3)
+                except asyncio.TimeoutError:
+                    self._server_process.kill()
             self._server_process = None
+            # 手元の adb を止めても、接続を待っている端末側の scrcpy-server は終わらない。
+            # [s] は、この pkill を実行するシェル自身に一致させないため
+            try:
+                await self._run_adb("shell", f"pkill -f [s]cid={self.scid}")
+            except RuntimeError as e:
+                logger.warning(f"Failed to stop scrcpy-server on {self.serial}: {e}")
         
         # 自ポートのフォワードのみ削除（--remove-all は他サービスの forward を破壊するため使用禁止）
         await self._run_adb("forward", "--remove", f"tcp:{self.local_port}")

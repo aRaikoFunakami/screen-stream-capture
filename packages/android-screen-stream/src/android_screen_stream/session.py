@@ -263,7 +263,9 @@ class StreamSession:
     
     async def stop(self) -> None:
         """ストリーミングセッションを停止"""
-        if not self._running:
+        # 端末側が先に閉じると _running は False になる。その場合もクライアントの後始末は要る
+        client, self._client = self._client, None
+        if not self._running and client is None:
             return
         
         logger.info(f"Stopping stream session for {self.serial}")
@@ -284,9 +286,8 @@ class StreamSession:
                 pass
             self._delayed_stop_task = None
         
-        if self._client:
-            await self._client.stop()
-            self._client = None
+        if client:
+            await client.stop()
 
         # 解析/キャッシュをリセット
         self._extractor = _H264UnitExtractor()
