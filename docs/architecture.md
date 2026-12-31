@@ -13,7 +13,7 @@ graph TB
     subgraph Android["Android Device"]
         SC["Screen Capture (MediaProjection)"]
         ENC["H.264 Encoder (MediaCodec)"]
-        SOCK["Unix Domain Socket (localabstract:scrcpy)"]
+        SOCK["Unix Domain Socket (localabstract:scrcpy_SCID)"]
         SC --> ENC --> SOCK
     end
 
@@ -55,8 +55,8 @@ sequenceDiagram
     Session->>Client: ScrcpyClient(serial, config)
     Session->>Client: await start()
     Client->>ADB: push scrcpy-server.jar
-    Client->>ADB: forward tcp:PORT localabstract:scrcpy
-    Client->>ADB: shell app_process (raw_stream=true)
+    Client->>ADB: forward tcp:PORT localabstract:scrcpy_SCID
+    Client->>ADB: shell app_process (scid=SCID, raw_stream=true, send_dummy_byte=true)
     Client->>Server: TCP connect
     
     loop ストリーミング
@@ -93,10 +93,12 @@ scrcpy-server は Android デバイス上で動作する Java アプリケーシ
 ```bash
 adb shell CLASSPATH=/data/local/tmp/scrcpy-server.jar \
     app_process / com.genymobile.scrcpy.Server 3.3.4 \
+    scid=SCID \
     tunnel_forward=true \
     audio=false \
     control=false \
     raw_stream=true \
+    send_dummy_byte=true \
     max_size=720 \
     max_fps=30
 ```
@@ -104,8 +106,10 @@ adb shell CLASSPATH=/data/local/tmp/scrcpy-server.jar \
 **主要オプション:**
 | オプション | 説明 |
 |-----------|------|
+| `scid=SCID` | 接続ごとに変える 8 桁の 16 進数。socket の名前を分け、端末に残った別の scrcpy-server とぶつからないようにする |
 | `tunnel_forward=true` | adb forward を使用して TCP 接続 |
 | `raw_stream=true` | メタデータなしの純粋な H.264 出力 |
+| `send_dummy_byte=true` | 接続の最初に 1 バイトを送る。起動の完了を知るために使い、映像には渡さない。`raw_stream=true` が無効にするので後に置く |
 | `max_size=720` | 最大解像度（幅または高さ） |
 | `max_fps=30` | 最大フレームレート |
 | `audio=false` | 音声無効 |
@@ -132,7 +136,7 @@ async with ScrcpyClient(
 **接続フロー:**
 ```
 1. adb push scrcpy-server.jar /data/local/tmp/
-2. adb forward tcp:PORT localabstract:scrcpy
+2. adb forward tcp:PORT localabstract:scrcpy_SCID
 3. adb shell ... scrcpy-server ...
 4. asyncio.open_connection("localhost", PORT)
 5. async for chunk in reader: yield chunk
