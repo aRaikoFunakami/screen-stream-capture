@@ -15,6 +15,7 @@
 - デバイス詳細: `GET /api/devices/{serial}`
 - デバイス変更イベント（SSE）: `GET /api/events`
 - セッション一覧: `GET /api/sessions`
+- 配信のつなぎ直し: `POST /api/sessions/{serial}/restart`（購読者を切断せずに scrcpy-server だけを入れ替える。新しい映像を受けたら `200`、配信が無ければ `404`、起動できないか 10 秒以内に映像が届かなければ `502`）
 
 詳細は [docs/openapi.json](openapi.json) を参照。
 
