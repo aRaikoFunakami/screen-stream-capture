@@ -1,11 +1,13 @@
 """
 StreamSession - マルチキャスト対応のストリーミングセッション管理
 
-複数クライアントへの同時配信、設定の動的変更をサポート
+複数クライアントへの同時配信、設定の動的変更をサポート。
+映像が途切れた配信は、購読者を残したまま中の ScrcpyClient だけを入れ替える(StreamSession.restart)。
 """
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from typing import AsyncIterator, Optional
 
@@ -13,6 +15,10 @@ from .config import StreamConfig
 from .client import ScrcpyClient
 
 logger = logging.getLogger(__name__)
+
+# この秒数以上映像を受けていない配信は、止まったとみなして入れ替える。
+# 正常な配信でも、画面が動かなければ 10 秒ほど空くことがある
+STALL_TIMEOUT_SEC = 60.0
 
 
 class _H264UnitExtractor:
@@ -225,9 +231,14 @@ class StreamSession:
         
         self._client: Optional[ScrcpyClient] = None
         self._running = False
+        self._restarting = False
+        self._last_data_at = time.monotonic()
+        self._data_received = asyncio.Event()
         self._subscribers: list[asyncio.Queue[bytes]] = []
         self._lock = asyncio.Lock()
         self._subscribe_lock = asyncio.Lock()
+        # 入れ替えと停止を 1 つずつ行う。重なると scrcpy-server が 2 本になるか、管理から外れる
+        self._restart_lock = asyncio.Lock()
         self._broadcast_task: Optional[asyncio.Task] = None
         self._delayed_stop_task: Optional[asyncio.Task] = None
         self._stats = StreamStats()
@@ -248,7 +259,10 @@ class StreamSession:
             return
         
         logger.info(f"Starting stream session for {self.serial}")
-        
+        await self._start_client()
+        logger.info(f"Stream session started for {self.serial}")
+    
+    async def _start_client(self) -> None:
         client = ScrcpyClient(
             serial=self.serial,
             server_jar=self.server_jar,
@@ -259,39 +273,26 @@ class StreamSession:
         # 起動し終えてから持つ。先に持つと、起動中に呼ばれた stop() が起動途中のクライアントを止める
         self._client = client
         self._running = True
+        self._last_data_at = time.monotonic()
+        self._data_received.clear()
         self._broadcast_task = asyncio.create_task(self._run_broadcast())
-        
-        logger.info(f"Stream session started for {self.serial}")
     
-    async def stop(self) -> None:
-        """ストリーミングセッションを停止"""
-        # 端末側が先に閉じると _running は False になる。その場合もクライアントの後始末は要る
+    async def _stop_client(self) -> None:
+        """クライアントを止め、解析の途中のデータと GOP キャッシュを捨てる。購読者には触れない"""
         client, self._client = self._client, None
-        if not self._running and client is None:
-            return
-        
-        logger.info(f"Stopping stream session for {self.serial}")
         self._running = False
         
-        if self._broadcast_task:
-            self._broadcast_task.cancel()
+        task, self._broadcast_task = self._broadcast_task, None
+        if task:
+            task.cancel()
             try:
-                await self._broadcast_task
+                await task
             except asyncio.CancelledError:
                 pass
-
-        if self._delayed_stop_task:
-            self._delayed_stop_task.cancel()
-            try:
-                await self._delayed_stop_task
-            except asyncio.CancelledError:
-                pass
-            self._delayed_stop_task = None
         
         if client:
             await client.stop()
 
-        # 解析/キャッシュをリセット
         self._extractor = _H264UnitExtractor()
         self._last_sps = b""
         self._last_pps = b""
@@ -299,8 +300,9 @@ class StreamSession:
         self._gop_nals.clear()
         self._gop_bytes = 0
         self._gop_has_idr = False
-        
-        # 購読者に終了を通知
+    
+    async def _end_subscribers(self) -> None:
+        """購読者に終了を通知"""
         async with self._lock:
             for queue in self._subscribers:
                 try:
@@ -309,8 +311,78 @@ class StreamSession:
                     pass
             self._subscribers.clear()
             self._stats.subscriber_count = 0
+    
+    async def stop(self) -> None:
+        """ストリーミングセッションを停止"""
+        async with self._restart_lock:
+            # 端末側が先に閉じると _running は False になる。その場合もクライアントの後始末は要る
+            if not self._running and self._client is None:
+                return
+            
+            logger.info(f"Stopping stream session for {self.serial}")
+            
+            if self._delayed_stop_task:
+                self._delayed_stop_task.cancel()
+                try:
+                    await self._delayed_stop_task
+                except asyncio.CancelledError:
+                    pass
+                self._delayed_stop_task = None
+            
+            await self._stop_client()
+            await self._end_subscribers()
+            
+            logger.info(f"Stream session stopped for {self.serial}")
+    
+    async def restart(self) -> None:
+        """購読者を残したまま、中の ScrcpyClient だけを入れ替える
         
-        logger.info(f"Stream session stopped for {self.serial}")
+        入れ替えの間、購読者は切断されず、is_running も True のままになる。
+        同時に頼まれた入れ替えは、順番に行う。
+        
+        Raises:
+            RuntimeError, ConnectionError: 新しいクライアントを起動できない場合。
+                購読者には stop() と同じく終了が届く
+        """
+        await self._restart(only_if_stalled=False)
+    
+    async def restart_if_stalled(self) -> bool:
+        """STALL_TIMEOUT_SEC 以上映像を受けていなければ restart() する
+        
+        Returns:
+            bool: 入れ替えたら True
+        """
+        return await self._restart(only_if_stalled=True)
+    
+    async def _restart(self, *, only_if_stalled: bool) -> bool:
+        async with self._restart_lock:
+            if only_if_stalled:
+                # 先に並んでいた入れ替えが終わっていれば、もう止まっていない
+                if not self.is_stalled:
+                    return False
+                logger.warning(
+                    f"No video from {self.serial} for {time.monotonic() - self._last_data_at:.0f}s. "
+                    "Restarting scrcpy-server"
+                )
+            else:
+                logger.info(f"Restarting scrcpy-server for {self.serial}")
+            
+            self._restarting = True
+            try:
+                # 古いクライアントが止まり終えてから起動する。同時に動く scrcpy-server は 1 本だけ
+                await self._stop_client()
+                await self._start_client()
+            except BaseException:
+                self._restarting = False
+                await self._end_subscribers()
+                raise
+            finally:
+                self._restarting = False
+            return True
+    
+    async def wait_for_data(self) -> None:
+        """今のクライアントから最初の映像を受けるまで待つ。時間の上限は呼び出し元が付ける"""
+        await self._data_received.wait()
     
     async def update_config(self, config: StreamConfig) -> None:
         """設定を更新してセッションを再起動
@@ -354,8 +426,9 @@ class StreamSession:
 
             if should_restart:
                 logger.info(f"Restarting stream session for fresh subscriber: {self.serial}")
-                await self.stop()
-                await self.start()
+                await self.restart()
+            else:
+                await self.restart_if_stalled()
 
             # 既に誰かが視聴中なら、GOPスナップショットをキューに先に詰めてから購読者登録する。
             # (ロック中に詰めることで、スナップショットとライブデータの順序が崩れない)
@@ -386,7 +459,7 @@ class StreamSession:
                 try:
                     chunk = await asyncio.wait_for(queue.get(), timeout=30.0)
                 except asyncio.TimeoutError:
-                    if not self._running:
+                    if not self.is_running:
                         break
                     continue
 
@@ -482,7 +555,6 @@ class StreamSession:
         if not self._client:
             return
         
-        import time
         chunk_count = 0
         nal_count = 0
         prev_chunk_t: float | None = None
@@ -495,6 +567,8 @@ class StreamSession:
                 
                 chunk_recv_t = time.perf_counter()
                 chunk_count += 1
+                self._last_data_at = time.monotonic()
+                self._data_received.set()
                 
                 # TCP chunk 到着間隔を記録（scrcpy からのデータ頻度）
                 if chunk_count % 30 == 0:
@@ -538,8 +612,13 @@ class StreamSession:
     
     @property
     def is_running(self) -> bool:
-        """セッションが起動中かどうか"""
-        return self._running
+        """セッションが起動中かどうか。クライアントの入れ替え中も True"""
+        return self._running or self._restarting
+    
+    @property
+    def is_stalled(self) -> bool:
+        """起動中なのに、STALL_TIMEOUT_SEC 以上映像を受けていないかどうか"""
+        return self._running and time.monotonic() - self._last_data_at >= STALL_TIMEOUT_SEC
     
     @property
     def subscriber_count(self) -> int:
