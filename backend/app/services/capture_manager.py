@@ -15,6 +15,11 @@ work/multi_device_stream_and_capture/plan.md.
     
     この遅延は、デコーダが起動直後でまだフレームが届いていない状態で
     キャプチャリクエストを受けた場合に発生します。
+
+古い画像を返さないための処理:
+    - 配信の購読が終わったら、ためてある画像を捨てて購読し直す。
+    - 撮影を頼まれたときに配信が止まっていたら、配信の scrcpy-server を入れ替え、
+      ためてある画像を捨てて新しい画像を待つ。
 """
 
 from __future__ import annotations
@@ -208,6 +213,7 @@ class CaptureWorker:
 
         async with self._encode_sem:
             t1 = time.perf_counter()
+            await self._restart_stream_if_stalled()
             frame = await self._get_latest_frame(
                 timeout_sec=wait_timeout_sec,
                 wait_for_new_frame=wait_for_new_frame,
@@ -252,6 +258,17 @@ class CaptureWorker:
         await asyncio.to_thread(file_path.write_bytes, jpeg)
 
         return str(file_path)
+
+    async def _restart_stream_if_stalled(self) -> None:
+        """配信が止まっていたら scrcpy-server を入れ替え、ためてある画像を捨てる。"""
+        session = self._stream_manager.get_session(self.serial)
+        if session is not None and await session.restart_if_stalled():
+            await self._drop_latest_frame()
+
+    async def _drop_latest_frame(self) -> None:
+        """ためてある画像を捨てる。次の撮影は、新しい画像が届くまで待つ。"""
+        async with self._cond:
+            self._latest_frame = None
 
     async def _get_latest_frame(self, *, timeout_sec: float, wait_for_new_frame: bool) -> FrameBuffer:
         """キャプチャリクエスト時に最新フレームを取得する。
@@ -481,10 +498,12 @@ class CaptureWorker:
         total_bytes = 0
         max_retries = 10
         retry_delay = 2.0
+        attempt = 0  # 映像を 1 つも受けずに終わった購読が、続いた回数
 
         logger.info(f"Capture feed loop started for {self.serial}")
 
-        for attempt in range(max_retries):
+        while True:
+            received = False
             try:
                 # セッションを毎回取得（再起動で別インスタンスになる可能性があるため）
                 session = await self._stream_manager.get_or_create(self.serial)
@@ -492,6 +511,7 @@ class CaptureWorker:
                 async for chunk in session.subscribe():
                     if not chunk or self._proc is None:
                         break
+                    received = True
                     
                     # SPS変更を検出（解像度変更の検出）
                     sps = _find_sps_nal_unit(chunk)
@@ -519,21 +539,31 @@ class CaptureWorker:
                     except (BrokenPipeError, ConnectionResetError):
                         logger.warning(f"Capture feed {self.serial}: pipe broken after {chunk_count} chunks")
                         return
-                # Normal exit from subscribe() iterator
-                logger.info(f"Capture feed {self.serial}: subscribe iterator ended normally after {chunk_count} chunks")
-                break
+                if self._proc is None:
+                    break
+                # 配信が止められた・作り直された。ためてある画像はもう古いので捨て、購読し直す
+                logger.info(f"Capture feed {self.serial}: subscription ended after {chunk_count} chunks, resubscribing")
+                await self._drop_latest_frame()
             except asyncio.CancelledError:
                 raise
             except (ConnectionRefusedError, OSError) as e:
-                if attempt < max_retries - 1:
-                    logger.warning(f"Capture feed {self.serial}: connection error ({e}), retrying in {retry_delay}s (attempt {attempt + 1}/{max_retries})")
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 5.0)
-                else:
-                    logger.error(f"Capture feed loop error for {self.serial}: {e} (giving up after {max_retries} attempts)")
+                logger.warning(f"Capture feed {self.serial}: connection error ({e})")
             except Exception as e:
                 logger.error(f"Capture feed loop error for {self.serial}: {e}")
                 break
+
+            if received:
+                # 映像を受けていた購読が終わったときは、待たずにつなぎ直す
+                attempt = 0
+                retry_delay = 2.0
+                continue
+            attempt += 1
+            if attempt >= max_retries:
+                logger.error(f"Capture feed loop for {self.serial}: giving up after {max_retries} attempts")
+                break
+            logger.warning(f"Capture feed {self.serial}: retrying in {retry_delay}s (attempt {attempt}/{max_retries})")
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 5.0)
 
         logger.info(f"Capture feed loop ended for {self.serial}: {chunk_count} chunks, {total_bytes} bytes")
 
