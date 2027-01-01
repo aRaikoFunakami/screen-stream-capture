@@ -274,7 +274,6 @@ class StreamSession:
         # 起動し終えてから持つ。先に持つと、起動中に呼ばれた stop() が起動途中のクライアントを止める
         self._client = client
         self._running = True
-        self._generation += 1
         self._last_data_at = time.monotonic()
         self._data_received.clear()
         self._broadcast_task = asyncio.create_task(self._run_broadcast())
@@ -283,6 +282,10 @@ class StreamSession:
         """クライアントを止め、解析の途中のデータと GOP キャッシュを捨てる。購読者には触れない"""
         client, self._client = self._client, None
         self._running = False
+        # ここから先の映像は、別のクライアントのものになる。端末側の後始末(数秒かかる)を
+        # 待つ前に番号を進め、キャッシュも捨てる。後にすると、その間の撮影や新しい購読者に、
+        # 入れ替え前の映像を渡してしまう
+        self._generation += 1
         
         task, self._broadcast_task = self._broadcast_task, None
         if task:
@@ -291,9 +294,6 @@ class StreamSession:
                 await task
             except asyncio.CancelledError:
                 pass
-        
-        if client:
-            await client.stop()
 
         self._extractor = _H264UnitExtractor()
         self._last_sps = b""
@@ -302,6 +302,9 @@ class StreamSession:
         self._gop_nals.clear()
         self._gop_bytes = 0
         self._gop_has_idr = False
+        
+        if client:
+            await client.stop()
     
     async def _end_subscribers(self) -> None:
         """購読者に終了を通知"""
@@ -441,11 +444,20 @@ class StreamSession:
                 total_subscribers = len(self._subscribers)
                 should_restart = self._running and total_subscribers == 0 and self._stats.chunks_sent > 0
 
-            if should_restart:
-                logger.info(f"Restarting stream session for fresh subscriber: {self.serial}")
-                await self.restart()
-            else:
-                await self.restart_if_stalled()
+            try:
+                if should_restart:
+                    logger.info(f"Restarting stream session for fresh subscriber: {self.serial}")
+                    await self.restart()
+                else:
+                    await self.restart_if_stalled()
+            except asyncio.CancelledError:
+                # 入れ替えは最後まで進むが、この購読者は登録されない。誰もいなければ、
+                # 止める予約をし直す(上でキャンセルしたため)
+                async with self._lock:
+                    idle = len(self._subscribers) == 0
+                if idle and not self._delayed_stop_task:
+                    self._delayed_stop_task = asyncio.create_task(self._delayed_stop())
+                raise
 
             # 今のクライアントがもう配った分を、キューに先に詰めてから購読者登録する。
             # IDR まで進んでいれば最新 GOP、まだなら SPS/PPS と直前の AUD/SEI。
@@ -639,7 +651,7 @@ class StreamSession:
     
     @property
     def generation(self) -> int:
-        """クライアントを起動するたびに増える番号。購読者が、映像の入れ替わりを知るのに使う"""
+        """クライアントを止めるたびに増える番号。購読者が、映像の入れ替わりを知るのに使う"""
         return self._generation
     
     @property

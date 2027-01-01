@@ -30,6 +30,7 @@ class _Scrcpy:
         self.max_running = 0
         self.fail_from: int | None = None  # この番号以降のクライアントは起動に失敗する
         self.gate: asyncio.Event | None = None  # あれば、2 本目以降の起動はこれを待つ
+        self.stop_gate: asyncio.Event | None = None  # あれば、停止(端末側の後始末)はこれを待つ
 
     @property
     def running(self) -> int:
@@ -63,6 +64,8 @@ class _Scrcpy:
             await asyncio.Event().wait()  # 映像は止まるが、接続は閉じない
 
         async def stop(self) -> None:
+            if self.owner.stop_gate is not None:
+                await self.owner.stop_gate.wait()
             self.stopped = True
 
     def __call__(self, **_kwargs) -> "_Scrcpy.Client":
@@ -214,6 +217,51 @@ async def test_cancelling_the_caller_of_restart_does_not_end_other_subscribers(s
     assert scrcpy.running == 1
     await first.aclose()
     await session.stop()
+
+
+async def test_subscriber_joining_while_old_client_is_stopping_gets_no_old_video(scrcpy):
+    session = StreamSession("dev", "unused")
+    await session.start()
+    first = session.subscribe()
+    assert await _next_idr(first) == 0
+
+    scrcpy.stop_gate = asyncio.Event()
+    generation = session.generation
+    restarting = asyncio.create_task(session.restart())
+    await asyncio.sleep(0.05)  # 古いクライアントの後始末を待っている
+    assert session.generation != generation  # 購読者は、もう入れ替わったと分かる
+    late = session.subscribe()
+    late_idr = asyncio.create_task(_next_idr(late))
+    await asyncio.sleep(0.05)
+    scrcpy.stop_gate.set()
+    await restarting
+
+    assert await late_idr == 1
+    await first.aclose()
+    await late.aclose()
+    await session.stop()
+
+
+async def test_cancelled_first_subscriber_still_leaves_a_stop_scheduled(scrcpy):
+    """購読者 0 人からの再起動の途中で取り消されても、誰もいない配信が動き続けない."""
+    session = StreamSession("dev", "unused")
+    await session.start()
+    first = session.subscribe()
+    assert await _next_idr(first) == 0
+    await first.aclose()
+
+    scrcpy.gate = asyncio.Event()
+    joining = asyncio.create_task(_next_idr(session.subscribe()))
+    while len(scrcpy.clients) < 2:
+        await asyncio.sleep(0.01)
+    joining.cancel()
+    await asyncio.gather(joining, return_exceptions=True)
+    scrcpy.gate.set()
+
+    assert session._delayed_stop_task is not None
+    await asyncio.wait_for(session._delayed_stop_task, timeout=8)  # 5 秒後に止まる
+    assert not session.is_running
+    assert scrcpy.running == 0
 
 
 async def test_restart_does_not_revive_a_stopped_session(scrcpy):

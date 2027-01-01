@@ -30,6 +30,7 @@ def _idr(index: int) -> bytes:
 
 class _Client:
     count = 0
+    stop_gate: asyncio.Event | None = None  # あれば、停止(端末側の後始末)はこれを待つ
 
     def __init__(self, **_kwargs):
         self.index = _Client.count
@@ -43,7 +44,8 @@ class _Client:
         await asyncio.Event().wait()
 
     async def stop(self) -> None:
-        pass
+        if _Client.stop_gate is not None:
+            await _Client.stop_gate.wait()
 
 
 class _Stdin:
@@ -75,6 +77,7 @@ class _Proc:
 async def capture(monkeypatch, tmp_path):
     """配信を購読中の CaptureWorker. 1 本目の映像がデコーダに届き、画像が 1 枚たまった状態にする."""
     _Client.count = 0
+    monkeypatch.setattr(_Client, "stop_gate", None)
     monkeypatch.setattr(session_mod, "ScrcpyClient", _Client)
     manager = StreamManager(server_jar="unused")
     worker = CaptureWorker("dev", stream_manager=manager, output_dir=str(tmp_path))
@@ -162,6 +165,20 @@ async def test_capture_returns_current_frame_when_stream_is_not_stalled(capture)
 
     assert jpeg == b"\xff\xd8old"
     assert _Client.count == 1
+
+
+async def test_capture_does_not_return_old_frame_while_a_restart_is_in_progress(capture):
+    manager, worker = capture
+    _Client.stop_gate = asyncio.Event()
+    restarting = asyncio.create_task(manager.get_session("dev").restart())
+    await asyncio.sleep(0.05)  # 古いクライアントの後始末を待っている
+
+    try:
+        with pytest.raises(TimeoutError):
+            await worker.capture_jpeg(quality=None, save=False, wait_timeout_sec=0.05)
+    finally:
+        _Client.stop_gate.set()
+        await restarting
 
 
 def _solid_h264(color: str) -> bytes:
