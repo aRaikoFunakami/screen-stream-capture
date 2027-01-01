@@ -18,8 +18,10 @@ work/multi_device_stream_and_capture/plan.md.
 
 古い画像を返さないための処理:
     - 配信の購読が終わったら、ためてある画像を捨てて購読し直す。
-    - 撮影を頼まれたときに配信が止まっていたら、配信の scrcpy-server を入れ替え、
-      ためてある画像を捨てて新しい画像を待つ。
+    - 撮影を頼まれたときに配信が止まっていたら、配信の scrcpy-server を入れ替える。
+    - 配信の scrcpy-server が入れ替わったら(誰が入れ替えても)、デコーダを起動し直す。
+      デコーダの中に、入れ替え前の画像が残っているため。
+    - デコーダが今の配信の映像を受けるまでは、ためてある画像を捨てて新しい画像を待つ。
 """
 
 from __future__ import annotations
@@ -170,6 +172,9 @@ class CaptureWorker:
         self._task_read: Optional[asyncio.Task[None]] = None
         self._task_stderr: Optional[asyncio.Task[None]] = None
 
+        # デコーダに渡している映像の出どころ(セッションと、その generation)
+        self._decoded_stream: Optional[tuple[object, int]] = None
+
         self._seq = 0
         self._latest_frame: Optional[FrameBuffer] = None
         self._cond = asyncio.Condition()
@@ -260,9 +265,16 @@ class CaptureWorker:
         return str(file_path)
 
     async def _restart_stream_if_stalled(self) -> None:
-        """配信が止まっていたら scrcpy-server を入れ替え、ためてある画像を捨てる。"""
+        """配信が止まっていたら scrcpy-server を入れ替える。
+
+        デコーダが今の配信の映像をまだ受けていなければ、ためてある画像は入れ替え前のものなので捨てる。
+        ほかの購読者や手動の操作が入れ替えた場合も、ここで捨てる。
+        """
         session = self._stream_manager.get_session(self.serial)
-        if session is not None and await session.restart_if_stalled():
+        if session is not None:
+            await session.restart_if_stalled()
+        current = (session, session.generation) if session is not None else None
+        if current != self._decoded_stream:
             await self._drop_latest_frame()
 
     async def _drop_latest_frame(self) -> None:
@@ -418,6 +430,19 @@ class CaptureWorker:
         """解像度変更時にffmpegデコーダを再起動する。"""
         logger.info(f"Restarting decoder for resolution change: {self.serial}")
         
+        # 先に読み取りをやめる。ffmpeg は終わるときに中に持っていた画像を出すので、
+        # 後にすると、それが最新の画像として残る
+        if self._task_read is not None:
+            self._task_read.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task_read
+            self._task_read = None
+        if self._task_stderr is not None:
+            self._task_stderr.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task_stderr
+            self._task_stderr = None
+        
         # 現在のffmpegプロセスを停止
         if self._proc is not None:
             with contextlib.suppress(Exception):
@@ -436,18 +461,6 @@ class CaptureWorker:
         self._height = None
         self._latest_frame = None
         
-        # タスクをキャンセル（読み取りタスクはプロセス終了で自動終了するはず）
-        if self._task_read is not None:
-            self._task_read.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_read
-            self._task_read = None
-        if self._task_stderr is not None:
-            self._task_stderr.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_stderr
-            self._task_stderr = None
-        
         # 新しいffmpegプロセスを起動
         await self._start_decoder_process_only()
         
@@ -459,23 +472,9 @@ class CaptureWorker:
 
     async def _start_decoder_process_only(self) -> None:
         """ffmpegプロセスのみを起動する（タスクは別途開始）。"""
-        args = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-nostats",
-            "-nostdin",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "pipe:1",
-        ]
+        # 最初の起動と同じ引数を使う。入力を調べる量を絞らないと、画面が動かず映像が
+        # 少ししか届かない間、ffmpeg が画像を 1 枚も出さない
+        args = list(_DECODER_ARGS)
 
         logger.info(f"Starting decoder process for {self.serial}: {' '.join(args)}")
 
@@ -512,6 +511,21 @@ class CaptureWorker:
                     if not chunk or self._proc is None:
                         break
                     received = True
+                    
+                    stream = (session, session.generation)
+                    if stream != self._decoded_stream:
+                        if self._decoded_stream is not None:
+                            # 配信が入れ替わった。デコーダに残る入れ替え前の画像を出さないよう、
+                            # 新しい映像の先頭(SPS)からデコーダを起動し直す
+                            sps = _find_sps_nal_unit(chunk)
+                            if sps is None:
+                                continue
+                            logger.info(f"Capture feed {self.serial}: stream replaced, restarting decoder")
+                            self._last_sps = sps
+                            await self._restart_decoder_for_resolution_change(chunk)
+                            self._decoded_stream = stream
+                            continue
+                        self._decoded_stream = stream
                     
                     # SPS変更を検出（解像度変更の検出）
                     sps = _find_sps_nal_unit(chunk)
