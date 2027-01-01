@@ -232,6 +232,7 @@ class StreamSession:
         self._client: Optional[ScrcpyClient] = None
         self._running = False
         self._restarting = False
+        self._generation = 0
         self._last_data_at = time.monotonic()
         self._data_received = asyncio.Event()
         self._subscribers: list[asyncio.Queue[bytes]] = []
@@ -273,6 +274,7 @@ class StreamSession:
         # 起動し終えてから持つ。先に持つと、起動中に呼ばれた stop() が起動途中のクライアントを止める
         self._client = client
         self._running = True
+        self._generation += 1
         self._last_data_at = time.monotonic()
         self._data_received.clear()
         self._broadcast_task = asyncio.create_task(self._run_broadcast())
@@ -343,6 +345,7 @@ class StreamSession:
         Raises:
             RuntimeError, ConnectionError: 新しいクライアントを起動できない場合。
                 購読者には stop() と同じく終了が届く
+            RuntimeError: セッションが停止済みの場合
         """
         await self._restart(only_if_stalled=False)
     
@@ -352,10 +355,24 @@ class StreamSession:
         Returns:
             bool: 入れ替えたら True
         """
+        if not self.is_stalled:
+            return False
         return await self._restart(only_if_stalled=True)
     
     async def _restart(self, *, only_if_stalled: bool) -> bool:
+        # 頼んだ側が途中で取り消されても、入れ替えは最後まで行う。
+        # 途中でやめると、ほかの購読者まで切断することになる
+        return await asyncio.shield(self._restart_unshielded(only_if_stalled=only_if_stalled))
+    
+    async def _restart_unshielded(self, *, only_if_stalled: bool) -> bool:
         async with self._restart_lock:
+            # 順番を待つ間に stop() されたセッションは起動し直さない。
+            # 起動すると、StreamManager の管理から外れた scrcpy-server が残る
+            if not self._running and self._client is None:
+                if only_if_stalled:
+                    return False
+                raise RuntimeError(f"Stream session for {self.serial} is stopped")
+            
             if only_if_stalled:
                 # 先に並んでいた入れ替えが終わっていれば、もう止まっていない
                 if not self.is_stalled:
@@ -430,11 +447,16 @@ class StreamSession:
             else:
                 await self.restart_if_stalled()
 
-            # 既に誰かが視聴中なら、GOPスナップショットをキューに先に詰めてから購読者登録する。
+            # 今のクライアントがもう配った分を、キューに先に詰めてから購読者登録する。
+            # IDR まで進んでいれば最新 GOP、まだなら SPS/PPS と直前の AUD/SEI。
+            # 既に誰かが視聴中のときのほか、入れ替えの直後も、登録より先に配信が進んでいることがある。
             # (ロック中に詰めることで、スナップショットとライブデータの順序が崩れない)
             async with self._lock:
                 late_join = len(self._subscribers) > 0
-                gop_snapshot = list(self._gop_nals) if (late_join and self._gop_has_idr) else []
+                if self._gop_has_idr:
+                    gop_snapshot = list(self._gop_nals)
+                else:
+                    gop_snapshot = [x for x in (self._last_sps, self._last_pps) if x] + self._au_prefix
                 # スナップショット分 + 余裕
                 qsize = max(200, len(gop_snapshot) + 200)
                 queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=qsize)
@@ -614,6 +636,11 @@ class StreamSession:
     def is_running(self) -> bool:
         """セッションが起動中かどうか。クライアントの入れ替え中も True"""
         return self._running or self._restarting
+    
+    @property
+    def generation(self) -> int:
+        """クライアントを起動するたびに増える番号。購読者が、映像の入れ替わりを知るのに使う"""
+        return self._generation
     
     @property
     def is_stalled(self) -> bool:

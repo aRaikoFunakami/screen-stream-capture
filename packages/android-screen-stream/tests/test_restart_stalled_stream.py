@@ -193,6 +193,50 @@ async def test_failed_restart_ends_subscribers_and_leaves_no_scrcpy(scrcpy):
     assert scrcpy.running == 0
 
 
+async def test_cancelling_the_caller_of_restart_does_not_end_other_subscribers(scrcpy):
+    session = StreamSession("dev", "unused")
+    await session.start()
+    first = session.subscribe()
+    assert await _next_idr(first) == 0
+    _stall(session, 61)
+
+    scrcpy.gate = asyncio.Event()
+    late = session.subscribe()
+    joining = asyncio.create_task(_next_idr(late))  # 後からつないだ人が入れ替えを始める
+    while len(scrcpy.clients) < 2:
+        await asyncio.sleep(0.01)
+    joining.cancel()  # 入れ替えの途中で切断した
+    await asyncio.gather(joining, return_exceptions=True)
+    scrcpy.gate.set()
+
+    assert await _next_idr(first) == 1
+    assert session.is_running
+    assert scrcpy.running == 1
+    await first.aclose()
+    await session.stop()
+
+
+async def test_restart_does_not_revive_a_stopped_session(scrcpy):
+    """入れ替えの順番を待つ間に stop() されたセッションは、起動し直さない."""
+    session = StreamSession("dev", "unused")
+    await session.start()
+    scrcpy.gate = asyncio.Event()
+    restarting = asyncio.create_task(session.restart())
+    while len(scrcpy.clients) < 2:
+        await asyncio.sleep(0.01)
+    stopping = asyncio.create_task(session.stop())
+    late_restart = asyncio.create_task(session.restart())
+    await asyncio.sleep(0.05)
+    scrcpy.gate.set()
+
+    await restarting
+    await stopping
+    with pytest.raises(RuntimeError, match="stopped"):
+        await late_restart
+    assert len(scrcpy.clients) == 2
+    assert scrcpy.running == 0
+
+
 async def test_concurrent_restarts_run_one_after_another(scrcpy):
     session = StreamSession("dev", "unused")
     await session.start()
