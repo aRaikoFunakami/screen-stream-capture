@@ -134,6 +134,55 @@
           }
         }
       }
+    },
+    "/api/sessions/{serial}/restart": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Restart scrcpy-server of a stream session without disconnecting subscribers",
+        "description": "映像が止まった配信を、手動でつなぎ直す。\n\n/api/ws/stream/{serial} の購読者は切断されず、入れ替え後の映像をそのまま受け取る。\n映像が止まってからの時間によらず入れ替える。認証は /api/ws/stream/{serial} と同じ(無し)。",
+        "operationId": "restart_session_api_sessions__serial__restart_post",
+        "parameters": [
+          {
+            "name": "serial",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Serial"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRestartResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No stream session for the device"
+          },
+          "502": {
+            "description": "scrcpy-server could not start, or no video arrived in time"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -275,6 +324,25 @@
           "capture_running"
         ],
         "title": "SessionInfo"
+      },
+      "SessionRestartResponse": {
+        "properties": {
+          "serial": {
+            "type": "string",
+            "title": "Serial"
+          },
+          "status": {
+            "type": "string",
+            "const": "restarted",
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "serial",
+          "status"
+        ],
+        "title": "SessionRestartResponse"
       },
       "SessionsResponse": {
         "properties": {

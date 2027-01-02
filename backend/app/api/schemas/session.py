@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -16,3 +18,8 @@ class SessionInfo(BaseModel):
 
 class SessionsResponse(BaseModel):
     sessions: list[SessionInfo]
+
+
+class SessionRestartResponse(BaseModel):
+    serial: str
+    status: Literal["restarted"]
